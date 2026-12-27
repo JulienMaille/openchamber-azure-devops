@@ -1,0 +1,148 @@
+{
+  "name": "openchamber-azure-devops",
+  "version": "0.2.4",
+  "description": "OpenChamber source-control provider extension for Azure DevOps Repos",
+  "type": "module",
+  "license": "MIT",
+  "files": [
+    "service/main.js",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "esbuild src/main.ts --bundle --platform=node --format=esm --target=node22 --outfile=service/main.js",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/*.test.mjs",
+    "pack": "node scripts/pack.mjs",
+    "check:guest": "bun node_modules/@openchamber/sdk/scripts/check-guest.ts ."
+  },
+  "openchamber": {
+    "apiVersion": 1,
+    "engines": {
+      "openchamber": ">=2.12.0"
+    },
+    "contributes": {
+      "panel": {
+        "id": "azure-devops",
+        "name": "Azure DevOps",
+        "icon": "git-repository"
+      },
+      "service": {
+        "entry": "service/main.js",
+        "runtime": "host",
+        "permissions": {
+          "exec": [
+            "git"
+          ]
+        },
+        "provides": [
+          "source-control"
+        ]
+      },
+      "sourceControl": {
+        "wire": 1,
+        "label": "Azure DevOps",
+        "terminology": {
+          "changeRequest": "pullRequest",
+          "ci": "checks"
+        },
+        "referencePrefix": {
+          "changeRequest": "#",
+          "issue": "#"
+        },
+        "repositoryPath": "namespace/name",
+        "instances": {
+          "defaultInstances": [],
+          "custom": true,
+          "allowLoopbackHttp": true,
+          "allowPort": true,
+          "placeholder": "https://contoso.visualstudio.com"
+        },
+        "capabilities": {
+          "projects": true,
+          "issues": true,
+          "changeRequests": true,
+          "draftChangeRequests": true,
+          "draftConversion": true,
+          "merge": {
+            "methods": [
+              "merge",
+              "squash"
+            ]
+          },
+          "ci": true,
+          "comments": true,
+          "commentEdit": true,
+          "reviews": true,
+          "state": true,
+          "labels": true,
+          "reviewers": true,
+          "reviewThreads": {
+            "reply": true,
+            "resolve": true
+          },
+          "changeRequestPatch": true,
+          "liveSummaries": true
+        },
+        "token": {
+          "header": "authorization",
+          "scheme": "basic",
+          "username": true,
+          "scopes": [
+            "Code (Read & write)",
+            "Pull request threads (Read & write)"
+          ],
+          "createPath": "/_usersSettings/tokens"
+        },
+        "transport": {
+          "httpsUsername": {
+            "kind": "login"
+          },
+          "appendDotGitToHttpsClone": false
+        },
+        "limits": {
+          "commentMaxLength": 100000,
+          "reviewerId": "login",
+          "labelsMax": 100,
+          "reviewersMax": 50
+        },
+        "trackedItems": {
+          "batchLimit": 20
+        },
+        "presentation": {
+          "abbreviation": "PR",
+          "promptNoun": "pull request",
+          "sharedNumberSpace": false,
+          "iconPath": "M22.67 5.33 v12.99 l-5.33 4.37 -8.27 -3.01 v2.99 L4.39 16.55 l13.64 1.07 V5.92 ZM18.12 5.99 10.47 1.33 v3.05 L3.44 6.45 1.33 9.16 v6.15 l3.01 1.33 V8.76 Zm0 0",
+          "urls": {
+            "changeRequest": [
+              "/{namespace+}/{repo}/pullrequest/{number}"
+            ],
+            "issue": []
+          },
+          "features": {
+            "authorCanReview": false,
+            "issueCloseReason": false,
+            "issueAssignees": false,
+            "issueEdit": true,
+            "changeRequestEdit": true,
+            "baseChange": true,
+            "updateBranch": false,
+            "rebase": false,
+            "submitRequirements": false
+          },
+          "changeRequestTemplates": [
+            ".azuredevops/pull_request_template.md"
+          ]
+        }
+      }
+    }
+  },
+  "devDependencies": {
+    "@openchamber/sdk": "^2.12.1",
+    "@types/node": "^24.0.0",
+    "diff": "^8.0.2",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.9.2"
+  }
+}
