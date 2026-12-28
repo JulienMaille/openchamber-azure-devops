@@ -1,4 +1,4 @@
-import type { AdoBuild, AdoPrStatus } from './ado.js';
+import type { AdoBuild, AdoPolicyEvaluation, AdoPrStatus } from './ado.js';
 import type { Call, Identity } from './core.js';
 
 export type CiRun = Identity & {
@@ -149,10 +149,40 @@ const summarizeRuns = (runs: CiRun[]): CiSummary => {
   return summary;
 };
 
-export const buildCi = (call: Call, builds: AdoBuild[], statuses: AdoPrStatus[], includeRuns: boolean): Ci | null => {
+const BUILD_POLICY_TYPE_ID = '0609b952-1397-4640-95ec-e00a01b2c241';
+
+const POLICY_STATE: Record<string, { status: string; conclusion: string | null }> = {
+  approved: { status: 'completed', conclusion: 'success' },
+  rejected: { status: 'completed', conclusion: 'failure' },
+  broken: { status: 'completed', conclusion: 'failure' },
+  queued: { status: 'queued', conclusion: null },
+  running: { status: 'in_progress', conclusion: null },
+  notapplicable: { status: 'completed', conclusion: 'skipped' },
+};
+
+// Build validation policies repeat the builds already listed from the builds endpoint, so they are skipped here.
+const policyRun = (call: Call, evaluation: AdoPolicyEvaluation): CiRun | null => {
+  const type = evaluation.configuration?.type;
+  if (type?.id === BUILD_POLICY_TYPE_ID || evaluation.configuration?.isEnabled === false) return null;
+  const mapped = POLICY_STATE[(evaluation.status ?? '').toLowerCase()] ?? { status: 'queued', conclusion: null };
+  const name = type?.displayName || 'Branch policy';
+  const run: CiRun = {
+    ...call.identity,
+    id: String(evaluation.evaluationId ?? `${type?.id ?? 'policy'}:${name}`),
+    name,
+    status: mapped.status,
+    conclusion: mapped.conclusion,
+  };
+  if (evaluation.startedDate) run.startedAt = evaluation.startedDate;
+  if (mapped.status === 'completed' && evaluation.completedDate) run.completedAt = evaluation.completedDate;
+  return run;
+};
+
+export const buildCi = (call: Call, builds: AdoBuild[], statuses: AdoPrStatus[], includeRuns: boolean, policies: AdoPolicyEvaluation[] = []): Ci | null => {
   const runs: CiRun[] = [
     ...latestBuilds(builds).map((build) => buildRun(call, build)),
     ...latestStatuses(statuses).filter((status) => status.context?.name || status.context?.genre).map((status) => statusRun(call, status)),
+    ...policies.flatMap((evaluation) => policyRun(call, evaluation) ?? []),
   ];
   const summary = summarizeRuns(runs);
   if (summary.total === 0) return null;

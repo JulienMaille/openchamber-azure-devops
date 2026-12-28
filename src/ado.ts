@@ -26,6 +26,7 @@ export type AdoLabel = { id?: string; name?: string; active?: boolean };
 
 export type AdoPull = {
   pullRequestId?: number;
+  codeReviewId?: number;
   title?: string;
   description?: string;
   status?: string;
@@ -131,6 +132,14 @@ export type AdoBuild = {
   finishTime?: string;
   queueTime?: string;
   _links?: { web?: { href?: string } };
+};
+
+export type AdoPolicyEvaluation = {
+  evaluationId?: string;
+  status?: string;
+  startedDate?: string;
+  completedDate?: string;
+  configuration?: { id?: number; isBlocking?: boolean; isEnabled?: boolean; type?: { id?: string; displayName?: string } };
 };
 
 export type AdoTeam = { id?: string; name?: string; isDefaultTeam?: boolean };
@@ -366,6 +375,14 @@ export const createAdo = (forge: SourceControlForge) => {
     return Array.isArray(data?.value) ? data.value : [];
   };
 
+  const readPolicyEvaluations = async (call: Call, coords: Coords, projectId: string, codeReviewId: number): Promise<AdoPolicyEvaluation[]> => {
+    const artifactId = `vstfs:///CodeReview/CodeReviewId/${projectId}/${codeReviewId}`;
+    const data = await api<AdoList<AdoPolicyEvaluation>>(call, 'GET', `${projectApiPath(coords)}/policy/evaluations`, {
+      query: { artifactId, 'api-version': '7.1-preview.1' },
+    });
+    return Array.isArray(data?.value) ? data.value : [];
+  };
+
   const readProjectTeams = async (call: Call, projectId: string): Promise<AdoTeam[]> => {
     const data = await api<AdoList<AdoTeam>>(call, 'GET', `/_apis/projects/${encodeURIComponent(projectId)}/teams`, { query: { ...API } });
     return Array.isArray(data?.value) ? data.value : [];
@@ -479,6 +496,7 @@ export const createAdo = (forge: SourceControlForge) => {
     readPrLabels,
     readPrStatuses,
     readPrBuilds,
+    readPolicyEvaluations,
     readProjectTeams,
     readTeamMembers,
     readWorkItem,

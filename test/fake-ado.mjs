@@ -315,7 +315,7 @@ export const createFakeAdo = () => {
     { id: 27000001, text: 'Completing pull request 84 and the associated work items.', createdBy: identity(MONA), createdDate: '2026-10-14T13:29:39Z', modifiedDate: '2026-10-14T13:29:39Z' },
   ]]]);
   const log = [];
-  const state = { pulls, threadsByPr, workItems, workItemComments, log, completion: null, commentSeq: 90000000, workItemCommentSeq: 27000001, changePageSize: null, commitsByPr: new Map(), builds };
+  const state = { pulls, threadsByPr, workItems, workItemComments, log, completion: null, commentSeq: 90000000, workItemCommentSeq: 27000001, changePageSize: null, commitsByPr: new Map(), builds, policyEvaluationsByPr: new Map() };
 
   const findPull = (id) => pulls.find((pull) => pull.pullRequestId === id);
   const items = (query) => {
@@ -438,7 +438,12 @@ export const createFakeAdo = () => {
         for (const operation of payload) {
           if (operation?.op === 'add' || operation?.op === 'replace') {
             const field = String(operation.path ?? '').replace(/^\/fields\//, '');
-            item.fields[field] = operation.value;
+            if (field === 'System.AssignedTo' && typeof operation.value === 'string') {
+              const user = [ME, MONA, ALEX].find((entry) => entry.id === operation.value || entry.uniqueName === operation.value || entry.displayName === operation.value);
+              item.fields[field] = user ? identity(user) : { id: operation.value, uniqueName: operation.value, displayName: operation.value };
+            } else {
+              item.fields[field] = operation.value;
+            }
           }
           if (operation?.op === 'remove') {
             const field = String(operation.path ?? '').replace(/^\/fields\//, '');
@@ -480,6 +485,12 @@ export const createFakeAdo = () => {
 
     if (pathname.startsWith(`/${PROJECT}/_apis/wit/`) || pathname.startsWith(`/${PROJECT_ID}/_apis/wit/`)) {
       return handleWit(method, pathname, query, payload);
+    }
+
+    if (method === 'GET' && pathname === `/${PROJECT}/_apis/policy/evaluations`) {
+      const match = /^vstfs:\/\/\/CodeReview\/CodeReviewId\/[^/]+\/(\d+)$/.exec(String(query.artifactId ?? ''));
+      const list = state.policyEvaluationsByPr.get(match ? Number(match[1]) : 0) ?? [];
+      return json(200, { value: list, count: list.length });
     }
 
     if (method === 'GET' && pathname === `/${PROJECT}/_apis/build/builds`) {

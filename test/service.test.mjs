@@ -47,7 +47,7 @@ describe('extension manifest', () => {
     assert.equal(sc.repositoryPath, 'namespace/name');
     assert.equal(sc.token.scheme, 'basic');
     assert.equal(sc.token.username, true);
-    assert.deepEqual(sc.capabilities.merge, { methods: ['merge', 'squash'] });
+    assert.deepEqual(sc.capabilities.merge, { methods: ['merge', 'squash', 'rebase'] });
     assert.deepEqual(sc.capabilities.reviewThreads, { reply: true, resolve: true });
     assert.equal(sc.capabilities.issues, true);
     assert.equal(sc.capabilities.ci, true);
@@ -55,6 +55,7 @@ describe('extension manifest', () => {
     assert.equal(sc.capabilities.labels, true);
     assert.equal(sc.capabilities.reviewers, true);
     assert.equal(sc.presentation.features.issueEdit, true);
+    assert.equal(sc.presentation.features.issueAssignees, true);
     assert.equal(sc.limits.labelsMax, 100);
     assert.deepEqual(sc.presentation.urls.changeRequest, ['/{namespace+}/{repo}/pullrequest/{number}']);
   });
@@ -364,6 +365,44 @@ describe('read side', () => {
     assert.equal(none.ci, null);
   });
 
+  test('changeRequestContext maps branch policy evaluations as checks', async () => {
+    h.fake.state.policyEvaluationsByPr.set(1, [
+      { evaluationId: 'eval-build', status: 'approved', configuration: { id: 1, isBlocking: true, type: { id: '0609b952-1397-4640-95ec-e00a01b2c241', displayName: 'Build' } } },
+      {
+        evaluationId: 'eval-comments', status: 'approved', startedDate: '2026-12-27T13:26:22Z', completedDate: '2026-12-27T13:26:23Z',
+        configuration: { id: 2, isBlocking: false, type: { id: 'c6a1889d-b943-4856-b76f-9e46bb6b0df2', displayName: 'Comment requirements' } },
+      },
+      {
+        evaluationId: 'eval-reviewers', status: 'queued', startedDate: '2026-12-27T13:26:22Z',
+        configuration: { id: 3, isBlocking: true, type: { id: 'fa4e907d-c16b-4a4c-9dfa-4906e5d171dd', displayName: 'Minimum number of reviewers' } },
+      },
+      {
+        evaluationId: 'eval-work', status: 'rejected', completedDate: '2026-12-27T13:27:00Z',
+        configuration: { id: 4, isBlocking: false, type: { id: '40e92b44-2fe1-4dd6-b3d8-74a9c21d0c6e', displayName: 'Work item linking' } },
+      },
+    ]);
+    try {
+      const context = await h.data('changeRequestContext', { ...read(), number: 1, includeDiff: false, includeTimeline: false, includeCIDetails: true });
+      const byName = new Map(context.ci.runs.map((run) => [run.name, run]));
+      assert.equal(byName.has('Build'), false);
+      assert.equal(byName.get('Comment requirements').status, 'completed');
+      assert.equal(byName.get('Comment requirements').conclusion, 'success');
+      assert.equal(byName.get('Comment requirements').completedAt, '2026-12-27T13:26:23Z');
+      assert.equal(byName.get('Minimum number of reviewers').status, 'queued');
+      assert.equal(byName.get('Minimum number of reviewers').conclusion, null);
+      assert.equal(byName.get('Work item linking').conclusion, 'failure');
+      assert.equal(context.ci.summary.total, 6);
+      assert.equal(context.ci.summary.success, 4);
+      assert.equal(context.ci.summary.pending, 1);
+      assert.equal(context.ci.summary.failure, 1);
+      assert.equal(context.ci.summary.state, 'failure');
+      const policyCalls = h.fake.state.log.filter((entry) => entry.path.endsWith('/_apis/policy/evaluations'));
+      assert.match(policyCalls.at(-1).query.artifactId, /^vstfs:\/\/\/CodeReview\/CodeReviewId\/99999999-9999-4999-8999-999999999999\/1$/);
+    } finally {
+      h.fake.state.policyEvaluationsByPr.delete(1);
+    }
+  });
+
   test('changeRequestContext without diff or timeline stays lean', async () => {
     const context = await h.data('changeRequestContext', {
       ...read(), number: 1, includeDiff: false, includeTimeline: false,
@@ -581,7 +620,7 @@ describe('read side', () => {
       { id: MONA.id, login: 'mona@example.com', name: 'Mona' },
     ]);
     const assignees = await h.data('listReviewerCandidates', { ...read(), project: { owner: 'Alpha/_git', name: 'Repo' }, role: 'assignee' });
-    assert.deepEqual(assignees, []);
+    assert.deepEqual(assignees, candidates);
   });
 });
 
@@ -796,6 +835,13 @@ describe('mutations', () => {
     assert.equal(h.fake.state.pulls[0].status, 'completed');
   });
 
+  test('merge with the rebase method maps to the Azure DevOps rebase strategy', async () => {
+    const target = { number: 5, head: 'review-work', base: 'main', headSha: HEAD_SHA };
+    const merged = await resolveAndPerform('change-request-merge', target, { method: 'rebase' });
+    assert.deepEqual(merged.result, { merged: true });
+    assert.equal(h.fake.state.completion.completionOptions.mergeStrategy, 'rebase');
+  });
+
   test('unsupported mutation kinds answer 501', async () => {
     const resolved = await h.data('mutation.resolveTarget', {
       context: mutationContext({ number: 1, head: 'feature', base: 'main', headSha: HEAD_SHA }),
@@ -870,6 +916,32 @@ describe('mutations', () => {
     });
     assert.equal(foreign.status, 409);
     assert.equal(foreign.code, 'SOURCE_CONTROL_MUTATION_TARGET_INVALID');
+  });
+
+  test('work item assignees can be set and cleared', async () => {
+    const baseTarget = { number: 102 };
+    const assigned = await resolveAndPerform('issue-assignees', baseTarget, { names: [ALEX.id] });
+    assert.deepEqual(assigned.result, {});
+    const item = h.fake.state.workItems.find((entry) => entry.id === 102);
+    assert.equal(item.fields['System.AssignedTo'].id, ALEX.id);
+    assert.deepEqual(await h.data('mutation.reconcile', {
+      kind: 'issue-assignees', input: { names: [ALEX.id] }, resolved: assigned.resolved,
+    }), { state: 'succeeded', result: {} });
+    const issue = await h.data('getIssue', { ...read(), number: 102, project: { owner: 'Alpha/_git', name: 'Repo' } });
+    assert.deepEqual(issue.assignees.map((user) => user.username), ['alex.stone@example.com']);
+
+    const tooMany = await h.failure('mutation.perform', {
+      kind: 'issue-assignees', input: { names: [MONA.id, ALEX.id] }, resolved: assigned.resolved,
+    });
+    assert.equal(tooMany.status, 409);
+    assert.equal(tooMany.code, 'UNSUPPORTED');
+
+    const cleared = await resolveAndPerform('issue-assignees', baseTarget, { names: [] });
+    assert.deepEqual(cleared.result, {});
+    assert.equal(item.fields['System.AssignedTo'], undefined);
+    assert.deepEqual(await h.data('mutation.reconcile', {
+      kind: 'issue-assignees', input: { names: [] }, resolved: cleared.resolved,
+    }), { state: 'succeeded', result: {} });
   });
 
   test('work item comments, title/body, labels and state', async () => {

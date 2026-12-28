@@ -558,6 +558,13 @@ var createAdo = (forge2) => {
     });
     return Array.isArray(data?.value) ? data.value : [];
   };
+  const readPolicyEvaluations = async (call, coords, projectId, codeReviewId) => {
+    const artifactId = `vstfs:///CodeReview/CodeReviewId/${projectId}/${codeReviewId}`;
+    const data = await api(call, "GET", `${projectApiPath(coords)}/policy/evaluations`, {
+      query: { artifactId, "api-version": "7.1-preview.1" }
+    });
+    return Array.isArray(data?.value) ? data.value : [];
+  };
   const readProjectTeams = async (call, projectId) => {
     const data = await api(call, "GET", `/_apis/projects/${encodeURIComponent(projectId)}/teams`, { query: { ...API } });
     return Array.isArray(data?.value) ? data.value : [];
@@ -659,6 +666,7 @@ var createAdo = (forge2) => {
     readPrLabels,
     readPrStatuses,
     readPrBuilds,
+    readPolicyEvaluations,
     readProjectTeams,
     readTeamMembers,
     readWorkItem,
@@ -784,10 +792,36 @@ var summarizeRuns = (runs) => {
   if (startedAt) summary.startedAt = startedAt;
   return summary;
 };
-var buildCi = (call, builds, statuses, includeRuns) => {
+var BUILD_POLICY_TYPE_ID = "0609b952-1397-4640-95ec-e00a01b2c241";
+var POLICY_STATE = {
+  approved: { status: "completed", conclusion: "success" },
+  rejected: { status: "completed", conclusion: "failure" },
+  broken: { status: "completed", conclusion: "failure" },
+  queued: { status: "queued", conclusion: null },
+  running: { status: "in_progress", conclusion: null },
+  notapplicable: { status: "completed", conclusion: "skipped" }
+};
+var policyRun = (call, evaluation) => {
+  const type = evaluation.configuration?.type;
+  if (type?.id === BUILD_POLICY_TYPE_ID || evaluation.configuration?.isEnabled === false) return null;
+  const mapped = POLICY_STATE[(evaluation.status ?? "").toLowerCase()] ?? { status: "queued", conclusion: null };
+  const name = type?.displayName || "Branch policy";
+  const run = {
+    ...call.identity,
+    id: String(evaluation.evaluationId ?? `${type?.id ?? "policy"}:${name}`),
+    name,
+    status: mapped.status,
+    conclusion: mapped.conclusion
+  };
+  if (evaluation.startedDate) run.startedAt = evaluation.startedDate;
+  if (mapped.status === "completed" && evaluation.completedDate) run.completedAt = evaluation.completedDate;
+  return run;
+};
+var buildCi = (call, builds, statuses, includeRuns, policies = []) => {
   const runs = [
     ...latestBuilds(builds).map((build) => buildRun(call, build)),
-    ...latestStatuses(statuses).filter((status) => status.context?.name || status.context?.genre).map((status) => statusRun(call, status))
+    ...latestStatuses(statuses).filter((status) => status.context?.name || status.context?.genre).map((status) => statusRun(call, status)),
+    ...policies.flatMap((evaluation) => policyRun(call, evaluation) ?? [])
   ];
   const summary = summarizeRuns(runs);
   if (summary.total === 0) return null;
@@ -1628,6 +1662,38 @@ var ensureSourceRepo = (input, project) => {
   if (owner.toLowerCase() === project.owner.toLowerCase() && repo.toLowerCase() === project.name.toLowerCase()) return;
   throw new CallError("This pull request lives in a repository outside this project", 404, "NOT_IN_NETWORK");
 };
+var readProjectPeople = async (call, projectId) => {
+  const teams = await ado.readProjectTeams(call, projectId);
+  const people = /* @__PURE__ */ new Map();
+  const queue = teams.filter((team) => team?.id).slice(0, 20);
+  const worker = async () => {
+    for (; ; ) {
+      const team = queue.shift();
+      if (!team?.id || people.size >= 200) return;
+      const members = await ado.readTeamMembers(call, projectId, team.id);
+      for (const member of members) {
+        const identity = member?.identity;
+        if (!identity?.id || people.has(identity.id)) continue;
+        const login = identity.uniqueName || identity.displayName || identity.id;
+        const person = { id: identity.id, login };
+        if (identity.displayName) person.name = identity.displayName;
+        people.set(identity.id, person);
+        if (people.size >= 200) return;
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(4, queue.length) }, worker));
+  return [...people.values()].sort((left, right) => left.login.localeCompare(right.login));
+};
+var assignedOf = (fields) => {
+  const value = fields["System.AssignedTo"];
+  if (!value || typeof value !== "object" || Array.isArray(value)) return { id: "", uniqueName: "" };
+  const identity = value;
+  return {
+    id: typeof identity.id === "string" ? identity.id : "",
+    uniqueName: typeof identity.uniqueName === "string" ? identity.uniqueName : ""
+  };
+};
 var handlers = {
   "auth.status": unsupported,
   "auth.verify": async (call) => {
@@ -1717,14 +1783,20 @@ var handlers = {
     return { items, page, hasMore: items.length === PAGE_SIZE };
   },
   changeRequestContext: async (call, input) => {
-    const { coords, project } = await resolveRepo(call, ado, text(input, "directory"), text(input, "remote"), selectorOf(input, "project"));
+    const { coords, repo, project } = await resolveRepo(call, ado, text(input, "directory"), text(input, "remote"), selectorOf(input, "project"));
     const number = integer(input, "number");
     const raw = await ado.readPull(call, coords, number);
     const includeDiff = input.includeDiff === true;
     const includeTimeline = input.includeTimeline === true;
     const includeCIDetails = input.includeCIDetails === true;
     const open = pullState(raw) === "open";
-    const ciPromise = open ? Promise.all([ado.readPrBuilds(call, coords, number), ado.readPrStatuses(call, coords, number)]).then(([builds, statuses]) => buildCi(call, builds, statuses, includeCIDetails)) : Promise.resolve(null);
+    const policyProjectId = repo.project?.id;
+    const codeReviewId = Number(raw.codeReviewId) || number;
+    const ciPromise = open ? Promise.all([
+      ado.readPrBuilds(call, coords, number),
+      ado.readPrStatuses(call, coords, number),
+      policyProjectId ? ado.readPolicyEvaluations(call, coords, policyProjectId, codeReviewId) : Promise.resolve([])
+    ]).then(([builds, statuses, policies]) => buildCi(call, builds, statuses, includeCIDetails, policies)) : Promise.resolve(null);
     const labelsPromise = ado.readPrLabels(call, coords, number);
     const [threads, diffPart, commits, labels, ci] = await Promise.all([
       ado.readThreads(call, coords, number),
@@ -1821,32 +1893,11 @@ var handlers = {
     return [...names].sort((left, right) => left.localeCompare(right)).map((name) => ({ name }));
   },
   listReviewerCandidates: async (call, input) => {
-    if (text(input, "role") === "assignee") return [];
     const selector = selectorOf(input, "project");
     const { repo } = await resolveRepo(call, ado, text(input, "directory"), text(input, "remote"), selector);
     const projectId = repo.project?.id;
     if (!projectId) return [];
-    const teams = await ado.readProjectTeams(call, projectId);
-    const people = /* @__PURE__ */ new Map();
-    const queue = teams.filter((team) => team?.id).slice(0, 20);
-    const worker = async () => {
-      for (; ; ) {
-        const team = queue.shift();
-        if (!team?.id || people.size >= 200) return;
-        const members = await ado.readTeamMembers(call, projectId, team.id);
-        for (const member of members) {
-          const identity = member?.identity;
-          if (!identity?.id || people.has(identity.id)) continue;
-          const login = identity.uniqueName || identity.displayName || identity.id;
-          const person = { id: identity.id, login };
-          if (identity.displayName) person.name = identity.displayName;
-          people.set(identity.id, person);
-          if (people.size >= 200) return;
-        }
-      }
-    };
-    await Promise.all(Array.from({ length: Math.min(4, queue.length) }, worker));
-    return [...people.values()].sort((left, right) => left.login.localeCompare(right.login));
+    return readProjectPeople(call, projectId);
   },
   readChangeRequestPatch: async (call, input) => {
     const { coords, project } = await resolveRepo(call, ado, text(input, "directory"), text(input, "remote"));
@@ -2103,7 +2154,7 @@ var perform = async (call, input) => {
     }
     case "change-request-merge": {
       const method = text(normalized, "method");
-      const strategy = method === "squash" ? "squash" : "noFastForward";
+      const strategy = method === "squash" ? "squash" : method === "rebase" ? "rebase" : "noFastForward";
       const headSha = text(target, "headSha");
       if (!/^[0-9a-f]{40}$/.test(headSha)) throw new CallError("The pull request head commit is required to merge", 409, "SOURCE_CONTROL_MUTATION_TARGET_MISMATCH");
       const data = await api(call, "PATCH", `${repo}/pullrequests/${number}`, {
@@ -2289,6 +2340,31 @@ var perform = async (call, input) => {
       await ado.patchWorkItem(call, coords, number, [change]);
       return {};
     }
+    case "issue-assignees": {
+      const wanted = readNames(normalized);
+      if (wanted.length > 1) throw new CallError("Azure DevOps work items take a single assignee", 409, "UNSUPPORTED");
+      const raw = await ado.readWorkItem(call, coords, number);
+      const current = assignedOf(raw.fields ?? {});
+      if (wanted.length === 0) {
+        if (!current.id) return {};
+        await ado.patchWorkItem(call, coords, number, [{ op: "remove", path: "/fields/System.AssignedTo" }]);
+        return {};
+      }
+      const name = wanted[0];
+      if (current.id === name || current.uniqueName !== "" && current.uniqueName.toLowerCase() === name.toLowerCase()) return {};
+      const { repo: targetRepo } = await repoAtCoords(call, ado, coords);
+      const projectId = targetRepo.project?.id;
+      const people = projectId ? await readProjectPeople(call, projectId) : [];
+      const person = people.find((entry) => entry.id === name || entry.login.toLowerCase() === name.toLowerCase());
+      const value = person?.login ?? name;
+      const updated = await ado.patchWorkItem(call, coords, number, [{ op: "add", path: "/fields/System.AssignedTo", value }]);
+      const assigned = updated?.fields?.["System.AssignedTo"];
+      const assignedId = assigned && typeof assigned === "object" && !Array.isArray(assigned) ? String(assigned.id ?? "") : "";
+      if (!assignedId || person && assignedId !== person.id) {
+        throw new CallError("Azure DevOps did not assign the work item", 502, "MALFORMED_RESPONSE");
+      }
+      return {};
+    }
     case "issue-state": {
       const desired = text(normalized, "state");
       if (desired !== "open" && desired !== "closed") throw new CallError("state is required", 400);
@@ -2437,6 +2513,15 @@ var reconcile = async (call, input) => {
     case "issue-labels": {
       const raw = await ado.readWorkItem(call, coords, number);
       return sameStringSet(workItemTags(raw.fields ?? {}), readNames(normalized)) ? { state: "succeeded", result: {} } : { state: "outcome-unknown" };
+    }
+    case "issue-assignees": {
+      const wanted = readNames(normalized);
+      if (wanted.length > 1) return NOT_APPLIED;
+      const raw = await ado.readWorkItem(call, coords, number);
+      const current = assignedOf(raw.fields ?? {});
+      if (wanted.length === 0) return current.id ? { state: "outcome-unknown" } : { state: "succeeded", result: {} };
+      const match = current.id === wanted[0] || current.uniqueName !== "" && current.uniqueName.toLowerCase() === wanted[0].toLowerCase();
+      return match ? { state: "succeeded", result: {} } : { state: "outcome-unknown" };
     }
     case "issue-state": {
       const desired = text(normalized, "state");

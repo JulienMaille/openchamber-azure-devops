@@ -1,6 +1,6 @@
 {
   "name": "openchamber-azure-devops",
-  "version": "0.2.4",
+  "version": "0.2.5",
   "description": "OpenChamber source-control provider extension for Azure DevOps Repos",
   "type": "module",
   "license": "MIT",
@@ -67,7 +67,8 @@
           "merge": {
             "methods": [
               "merge",
-              "squash"
+              "squash",
+              "rebase"
             ]
           },
           "ci": true,
@@ -123,7 +124,7 @@
           "features": {
             "authorCanReview": false,
             "issueCloseReason": false,
-            "issueAssignees": false,
+            "issueAssignees": true,
             "issueEdit": true,
             "changeRequestEdit": true,
             "baseChange": true,

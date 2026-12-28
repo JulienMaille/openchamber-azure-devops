@@ -128,6 +128,42 @@ const ensureSourceRepo = (input: Input, project: Project): void => {
   throw new CallError('This pull request lives in a repository outside this project', 404, 'NOT_IN_NETWORK');
 };
 
+type PersonChoice = { id: string; login: string; name?: string };
+
+const readProjectPeople = async (call: Call, projectId: string): Promise<PersonChoice[]> => {
+  const teams = await ado.readProjectTeams(call, projectId);
+  const people = new Map<string, PersonChoice>();
+  const queue = teams.filter((team) => team?.id).slice(0, 20);
+  const worker = async () => {
+    for (;;) {
+      const team = queue.shift();
+      if (!team?.id || people.size >= 200) return;
+      const members = await ado.readTeamMembers(call, projectId, team.id);
+      for (const member of members) {
+        const identity = member?.identity;
+        if (!identity?.id || people.has(identity.id)) continue;
+        const login = identity.uniqueName || identity.displayName || identity.id;
+        const person: PersonChoice = { id: identity.id, login };
+        if (identity.displayName) person.name = identity.displayName;
+        people.set(identity.id, person);
+        if (people.size >= 200) return;
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(4, queue.length) }, worker));
+  return [...people.values()].sort((left, right) => left.login.localeCompare(right.login));
+};
+
+const assignedOf = (fields: Record<string, unknown>): { id: string; uniqueName: string } => {
+  const value = fields['System.AssignedTo'];
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return { id: '', uniqueName: '' };
+  const identity = value as Record<string, unknown>;
+  return {
+    id: typeof identity.id === 'string' ? identity.id : '',
+    uniqueName: typeof identity.uniqueName === 'string' ? identity.uniqueName : '',
+  };
+};
+
 const handlers = {
   'auth.status': unsupported,
   'auth.verify': async (call) => {
@@ -222,16 +258,22 @@ const handlers = {
   },
 
   changeRequestContext: async (call, input) => {
-    const { coords, project } = await resolveRepo(call, ado, text(input, 'directory'), text(input, 'remote'), selectorOf(input, 'project'));
+    const { coords, repo, project } = await resolveRepo(call, ado, text(input, 'directory'), text(input, 'remote'), selectorOf(input, 'project'));
     const number = integer(input, 'number');
     const raw = await ado.readPull(call, coords, number);
     const includeDiff = input.includeDiff === true;
     const includeTimeline = input.includeTimeline === true;
     const includeCIDetails = input.includeCIDetails === true;
     const open = pullState(raw) === 'open';
+    const policyProjectId = repo.project?.id;
+    const codeReviewId = Number(raw.codeReviewId) || number;
     const ciPromise = open
-      ? Promise.all([ado.readPrBuilds(call, coords, number), ado.readPrStatuses(call, coords, number)])
-        .then(([builds, statuses]) => buildCi(call, builds, statuses, includeCIDetails))
+      ? Promise.all([
+        ado.readPrBuilds(call, coords, number),
+        ado.readPrStatuses(call, coords, number),
+        policyProjectId ? ado.readPolicyEvaluations(call, coords, policyProjectId, codeReviewId) : Promise.resolve([]),
+      ])
+        .then(([builds, statuses, policies]) => buildCi(call, builds, statuses, includeCIDetails, policies))
       : Promise.resolve(null);
     const labelsPromise = ado.readPrLabels(call, coords, number);
     const [threads, diffPart, commits, labels, ci] = await Promise.all([
@@ -346,32 +388,11 @@ const handlers = {
   },
 
   listReviewerCandidates: async (call, input) => {
-    if (text(input, 'role') === 'assignee') return [];
     const selector = selectorOf(input, 'project');
     const { repo } = await resolveRepo(call, ado, text(input, 'directory'), text(input, 'remote'), selector);
     const projectId = repo.project?.id;
     if (!projectId) return [];
-    const teams = await ado.readProjectTeams(call, projectId);
-    const people = new Map<string, { id: string; login: string; name?: string }>();
-    const queue = teams.filter((team) => team?.id).slice(0, 20);
-    const worker = async () => {
-      for (;;) {
-        const team = queue.shift();
-        if (!team?.id || people.size >= 200) return;
-        const members = await ado.readTeamMembers(call, projectId, team.id);
-        for (const member of members) {
-          const identity = member?.identity;
-          if (!identity?.id || people.has(identity.id)) continue;
-          const login = identity.uniqueName || identity.displayName || identity.id;
-          const person: { id: string; login: string; name?: string } = { id: identity.id, login };
-          if (identity.displayName) person.name = identity.displayName;
-          people.set(identity.id, person);
-          if (people.size >= 200) return;
-        }
-      }
-    };
-    await Promise.all(Array.from({ length: Math.min(4, queue.length) }, worker));
-    return [...people.values()].sort((left, right) => left.login.localeCompare(right.login));
+    return readProjectPeople(call, projectId);
   },
 
   readChangeRequestPatch: async (call, input) => {
@@ -656,7 +677,7 @@ const perform = async (call: Call, input: Input): Promise<SourceControlMutationR
     }
     case 'change-request-merge': {
       const method = text(normalized, 'method');
-      const strategy = method === 'squash' ? 'squash' : 'noFastForward';
+      const strategy = method === 'squash' ? 'squash' : method === 'rebase' ? 'rebase' : 'noFastForward';
       const headSha = text(target, 'headSha');
       if (!/^[0-9a-f]{40}$/.test(headSha)) throw new CallError('The pull request head commit is required to merge', 409, 'SOURCE_CONTROL_MUTATION_TARGET_MISMATCH');
       const data = await api<AdoPull | null>(call, 'PATCH', `${repo}/pullrequests/${number}`, {
@@ -847,6 +868,31 @@ const perform = async (call: Call, input: Input): Promise<SourceControlMutationR
       await ado.patchWorkItem(call, coords, number, [change]);
       return {};
     }
+    case 'issue-assignees': {
+      const wanted = readNames(normalized);
+      if (wanted.length > 1) throw new CallError('Azure DevOps work items take a single assignee', 409, 'UNSUPPORTED');
+      const raw = await ado.readWorkItem(call, coords, number);
+      const current = assignedOf(raw.fields ?? {});
+      if (wanted.length === 0) {
+        if (!current.id) return {};
+        await ado.patchWorkItem(call, coords, number, [{ op: 'remove', path: '/fields/System.AssignedTo' }]);
+        return {};
+      }
+      const name = wanted[0];
+      if (current.id === name || (current.uniqueName !== '' && current.uniqueName.toLowerCase() === name.toLowerCase())) return {};
+      const { repo: targetRepo } = await repoAtCoords(call, ado, coords);
+      const projectId = targetRepo.project?.id;
+      const people = projectId ? await readProjectPeople(call, projectId) : [];
+      const person = people.find((entry) => entry.id === name || entry.login.toLowerCase() === name.toLowerCase());
+      const value = person?.login ?? name;
+      const updated = await ado.patchWorkItem(call, coords, number, [{ op: 'add', path: '/fields/System.AssignedTo', value }]);
+      const assigned = updated?.fields?.['System.AssignedTo'];
+      const assignedId = assigned && typeof assigned === 'object' && !Array.isArray(assigned) ? String((assigned as Record<string, unknown>).id ?? '') : '';
+      if (!assignedId || (person && assignedId !== person.id)) {
+        throw new CallError('Azure DevOps did not assign the work item', 502, 'MALFORMED_RESPONSE');
+      }
+      return {};
+    }
     case 'issue-state': {
       const desired = text(normalized, 'state');
       if (desired !== 'open' && desired !== 'closed') throw new CallError('state is required', 400);
@@ -1009,6 +1055,15 @@ const reconcile = async (call: Call, input: Input): Promise<SourceControlReconci
       const raw = await ado.readWorkItem(call, coords, number);
       return sameStringSet(workItemTags(raw.fields ?? {}), readNames(normalized))
         ? { state: 'succeeded', result: {} } : { state: 'outcome-unknown' };
+    }
+    case 'issue-assignees': {
+      const wanted = readNames(normalized);
+      if (wanted.length > 1) return NOT_APPLIED;
+      const raw = await ado.readWorkItem(call, coords, number);
+      const current = assignedOf(raw.fields ?? {});
+      if (wanted.length === 0) return current.id ? { state: 'outcome-unknown' } : { state: 'succeeded', result: {} };
+      const match = current.id === wanted[0] || (current.uniqueName !== '' && current.uniqueName.toLowerCase() === wanted[0].toLowerCase());
+      return match ? { state: 'succeeded', result: {} } : { state: 'outcome-unknown' };
     }
     case 'issue-state': {
       const desired = text(normalized, 'state');
