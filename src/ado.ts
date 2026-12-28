@@ -400,9 +400,31 @@ export const createAdo = (forge: SourceControlForge) => {
     return api<AdoWorkItem>(call, 'GET', `${projectApiPath(coords)}/wit/workitems/${id}`, { query: { ...API } });
   };
 
-  // Work item search (WIQL) and batch reads are POST endpoints, and OpenChamber's
-  // outbound proxy only allows GET on provider reads. The reporting revisions
-  // endpoint is the GET-only way to list every work item of a project.
+  const WORKITEM_GET_BATCH_MAX = 200;
+
+  // The project feed omits System.Description to stay small; read the list page's
+  // descriptions through the GET batch form (a POST batch would be refused by the proxy).
+  const readWorkItemDescriptions = async (call: Call, coords: Coords, ids: number[]): Promise<Map<number, string>> => {
+    const wanted = [...new Set(ids.filter((id) => Number.isSafeInteger(id) && id > 0))];
+    const descriptions = new Map<number, string>();
+    for (let start = 0; start < wanted.length; start += WORKITEM_GET_BATCH_MAX) {
+      const chunk = wanted.slice(start, start + WORKITEM_GET_BATCH_MAX);
+      const data = await api<AdoList<AdoWorkItem>>(call, 'GET', `${projectApiPath(coords)}/wit/workitems`, {
+        query: { ...API, ids: chunk.join(','), fields: 'System.Description' },
+      });
+      for (const item of Array.isArray(data?.value) ? data.value : []) {
+        const id = Number(item?.id);
+        const description = item?.fields?.['System.Description'];
+        if (Number.isSafeInteger(id) && typeof description === 'string') descriptions.set(id, description);
+      }
+    }
+    return descriptions;
+  };
+
+  // Work item search (WIQL) is a POST endpoint, and OpenChamber's outbound proxy
+  // only allows GET on provider reads. The reporting revisions endpoint is the
+  // GET-only way to list every work item of a project; the page's descriptions
+  // come from the GET workitems batch read above.
   // shortcut: stops after REVISION_PAGES_MAX pages; work items past that are silently omitted.
   const REVISION_PAGES_MAX = 40;
 
@@ -500,6 +522,7 @@ export const createAdo = (forge: SourceControlForge) => {
     readProjectTeams,
     readTeamMembers,
     readWorkItem,
+    readWorkItemDescriptions,
     readLatestWorkItemRevisions,
     readWorkItemComments,
     readWorkItemTypeStates,

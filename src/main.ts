@@ -72,6 +72,30 @@ const activeLabelNames = (labels: AdoLabel[]): string[] => [...new Set(labels
   .filter((label) => label && label.active !== false && typeof label.name === 'string' && label.name.trim())
   .map((label) => String(label.name).trim()))];
 
+// ADO's pull request list cuts each description at 400 characters, while the
+// preview reads the list body: hydrate cut descriptions from the single pull.
+// A small worker pool keeps a page of long descriptions from bursting ADO.
+const ADO_LIST_DESCRIPTION_LIMIT = 400;
+const mapListedPulls = async (call: Call, coords: Coords, project: Project, pulls: AdoPull[]) => {
+  const items = pulls.map((pull) => mapPull(call, pull, project));
+  const work = items.filter((_item, index) => {
+    const description = pulls[index]?.description;
+    return typeof description === 'string' && description.length >= ADO_LIST_DESCRIPTION_LIMIT;
+  });
+  let cursor = 0;
+  const worker = async () => {
+    for (;;) {
+      const item = work[cursor];
+      cursor += 1;
+      if (!item) return;
+      const full = await ado.readPull(call, coords, item.number);
+      if (typeof full.description === 'string') item.body = full.description;
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(4, work.length) }, worker));
+  return items;
+};
+
 const findCommentThread = (threads: AdoThread[], commentRef: string): { thread: AdoThread; comment: NonNullable<AdoThread['comments']>[number] } | null => {
   const match = /^(\d{1,20}):(\d{1,20})$/.exec(commentRef);
   if (!match) return null;
@@ -247,13 +271,13 @@ const handlers = {
       }
       const start = (page - 1) * PAGE_SIZE;
       return {
-        items: matches.slice(start, start + PAGE_SIZE).map((pull) => mapPull(call, pull, project)),
+        items: await mapListedPulls(call, coords, project, matches.slice(start, start + PAGE_SIZE)),
         page,
         hasMore: start + PAGE_SIZE < matches.length,
       };
     }
     const batch = await ado.listPulls(call, coords, criteria, PAGE_SIZE, (page - 1) * PAGE_SIZE);
-    const items = batch.map((pull) => mapPull(call, pull, project));
+    const items = await mapListedPulls(call, coords, project, batch);
     return { items, page, hasMore: items.length === PAGE_SIZE };
   },
 
@@ -337,6 +361,13 @@ const handlers = {
     filtered.sort((left, right) => timeOf(right) - timeOf(left) || right.number - left.number);
     const start = (page - 1) * PAGE_SIZE;
     const items = filtered.slice(start, start + PAGE_SIZE);
+    // The list feed drops descriptions; the preview reads the list body, so fetch
+    // the descriptions of this page only.
+    const descriptions = await ado.readWorkItemDescriptions(call, coords, items.map((issue) => issue.number));
+    for (const issue of items) {
+      const description = descriptions.get(issue.number);
+      if (typeof description === 'string') issue.body = descriptionText(description);
+    }
     return { items, page, hasMore: start + PAGE_SIZE < filtered.length };
   },
 

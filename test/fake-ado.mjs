@@ -380,6 +380,15 @@ export const createFakeAdo = () => {
         columns: [{ referenceName: 'System.Id', name: 'ID' }],
       });
     }
+    if (method === 'GET' && tail === '/workitems') {
+      const ids = String(query.ids ?? '').split(',').map(Number).filter((id) => Number.isSafeInteger(id));
+      const wanted = typeof query.fields === 'string' ? query.fields.split(',').filter(Boolean) : null;
+      const value = workItems.filter((item) => ids.includes(item.id)).map((item) => {
+        const fields = wanted ? Object.fromEntries(Object.entries(item.fields).filter(([key]) => wanted.includes(key))) : { ...item.fields };
+        return { id: item.id, rev: item.rev, fields };
+      });
+      return json(200, { count: value.length, value });
+    }
     if (method === 'POST' && tail === '/workitemsbatch') {
       const ids = Array.isArray(payload?.ids) ? payload.ids.map(Number) : [];
       const wanted = Array.isArray(payload?.fields) ? payload.fields : null;
@@ -548,7 +557,10 @@ export const createFakeAdo = () => {
       if (creatorId) list = list.filter((pull) => pull.createdBy?.id === creatorId);
       if (reviewerId) list = list.filter((pull) => (pull.reviewers ?? []).some((reviewer) => reviewer.id === reviewerId));
       if (sourceRefName) list = list.filter((pull) => (pull.sourceRefName ?? '').toLowerCase() === sourceRefName.toLowerCase());
-      const page = list.slice(skip, skip + top);
+      // ADO's list response cuts descriptions at 400 characters; the single PR read keeps the full text.
+      const page = list.slice(skip, skip + top).map((pull) => (
+        typeof pull.description === 'string' ? { ...pull, description: pull.description.slice(0, 400) } : pull
+      ));
       return json(200, { value: page, count: page.length });
     }
 

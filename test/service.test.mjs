@@ -124,6 +124,24 @@ describe('read side', () => {
     assert.equal(draft.mergeableState, 'dirty');
   });
 
+  test('hydrates pull descriptions the ADO list cut at 400 characters', async () => {
+    // Longer than ADO's 400-character list cut, so the fake list really truncates it.
+    const description = `Intro\n${'x'.repeat(420)}TAIL`;
+    assert.ok(description.length > 400);
+    h.fake.state.pulls.push({
+      ...h.fake.state.pulls[0], pullRequestId: 99, title: 'Long body', description,
+      sourceRefName: 'refs/heads/long', reviewers: [], labels: [],
+    });
+    try {
+      const data = await h.data('listChangeRequests', { ...read(), state: 'open', people: 'any', page: 1 });
+      const body = data.items.find((item) => item.number === 99)?.body;
+      assert.equal(body, description);
+      assert.ok(body.endsWith('TAIL'));
+    } finally {
+      h.fake.state.pulls.pop();
+    }
+  });
+
   test('filters by state, people and text, and pages', async () => {
     const merged = await h.data('listChangeRequests', { ...read(), state: 'merged', people: 'any', page: 1 });
     assert.deepEqual(merged.items.map((item) => item.number), [3]);
@@ -565,7 +583,7 @@ describe('read side', () => {
     assert.equal(first.author.username, 'jane@example.com');
     assert.equal(first.assignees[0].username, 'jane@example.com');
     assert.deepEqual(first.labels, [{ name: 'sample' }, { name: 'crash' }]);
-    assert.equal(first.body, undefined);
+    assert.equal(first.body, 'The demo app crashes with a **stack overflow** after resume.');
     assert.equal(first.createdAt, '2026-12-27T13:23:55Z');
     assert.deepEqual(first.project, {
       provider: 'ext-azure-devops', instance: INSTANCE, id: REPO_ID, owner: 'Alpha/_git', name: 'Repo',

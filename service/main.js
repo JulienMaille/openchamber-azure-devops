@@ -582,6 +582,23 @@ var createAdo = (forge2) => {
     if (!Number.isSafeInteger(id) || id < 1) throw new CallError("A work item id is required", 400);
     return api(call, "GET", `${projectApiPath(coords)}/wit/workitems/${id}`, { query: { ...API } });
   };
+  const WORKITEM_GET_BATCH_MAX = 200;
+  const readWorkItemDescriptions = async (call, coords, ids) => {
+    const wanted = [...new Set(ids.filter((id) => Number.isSafeInteger(id) && id > 0))];
+    const descriptions = /* @__PURE__ */ new Map();
+    for (let start = 0; start < wanted.length; start += WORKITEM_GET_BATCH_MAX) {
+      const chunk = wanted.slice(start, start + WORKITEM_GET_BATCH_MAX);
+      const data = await api(call, "GET", `${projectApiPath(coords)}/wit/workitems`, {
+        query: { ...API, ids: chunk.join(","), fields: "System.Description" }
+      });
+      for (const item of Array.isArray(data?.value) ? data.value : []) {
+        const id = Number(item?.id);
+        const description = item?.fields?.["System.Description"];
+        if (Number.isSafeInteger(id) && typeof description === "string") descriptions.set(id, description);
+      }
+    }
+    return descriptions;
+  };
   const REVISION_PAGES_MAX = 40;
   const readLatestWorkItemRevisions = async (call, coords, fields) => {
     const collected = /* @__PURE__ */ new Map();
@@ -670,6 +687,7 @@ var createAdo = (forge2) => {
     readProjectTeams,
     readTeamMembers,
     readWorkItem,
+    readWorkItemDescriptions,
     readLatestWorkItemRevisions,
     readWorkItemComments,
     readWorkItemTypeStates,
@@ -1619,6 +1637,26 @@ var sameStringSet = (left, right) => {
   return a.size === b.size && [...a].every((value) => b.has(value));
 };
 var activeLabelNames = (labels) => [...new Set(labels.filter((label) => label && label.active !== false && typeof label.name === "string" && label.name.trim()).map((label) => String(label.name).trim()))];
+var ADO_LIST_DESCRIPTION_LIMIT = 400;
+var mapListedPulls = async (call, coords, project, pulls) => {
+  const items = pulls.map((pull) => mapPull(call, pull, project));
+  const work = items.filter((_item, index) => {
+    const description = pulls[index]?.description;
+    return typeof description === "string" && description.length >= ADO_LIST_DESCRIPTION_LIMIT;
+  });
+  let cursor = 0;
+  const worker = async () => {
+    for (; ; ) {
+      const item = work[cursor];
+      cursor += 1;
+      if (!item) return;
+      const full = await ado.readPull(call, coords, item.number);
+      if (typeof full.description === "string") item.body = full.description;
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(4, work.length) }, worker));
+  return items;
+};
 var findCommentThread = (threads, commentRef) => {
   const match = /^(\d{1,20}):(\d{1,20})$/.exec(commentRef);
   if (!match) return null;
@@ -1773,13 +1811,13 @@ var handlers = {
       }
       const start = (page - 1) * PAGE_SIZE;
       return {
-        items: matches.slice(start, start + PAGE_SIZE).map((pull) => mapPull(call, pull, project)),
+        items: await mapListedPulls(call, coords, project, matches.slice(start, start + PAGE_SIZE)),
         page,
         hasMore: start + PAGE_SIZE < matches.length
       };
     }
     const batch = await ado.listPulls(call, coords, criteria, PAGE_SIZE, (page - 1) * PAGE_SIZE);
-    const items = batch.map((pull) => mapPull(call, pull, project));
+    const items = await mapListedPulls(call, coords, project, batch);
     return { items, page, hasMore: items.length === PAGE_SIZE };
   },
   changeRequestContext: async (call, input) => {
@@ -1853,6 +1891,11 @@ var handlers = {
     filtered.sort((left, right) => timeOf(right) - timeOf(left) || right.number - left.number);
     const start = (page - 1) * PAGE_SIZE;
     const items = filtered.slice(start, start + PAGE_SIZE);
+    const descriptions = await ado.readWorkItemDescriptions(call, coords, items.map((issue) => issue.number));
+    for (const issue of items) {
+      const description = descriptions.get(issue.number);
+      if (typeof description === "string") issue.body = descriptionText(description);
+    }
     return { items, page, hasMore: start + PAGE_SIZE < filtered.length };
   },
   getIssue: async (call, input) => {
