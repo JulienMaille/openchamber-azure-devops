@@ -4,7 +4,7 @@ Azure DevOps Repos Git host extension for [OpenChamber](https://github.com/openc
 
 Adds **Azure DevOps** (`ext-azure-devops`) next to GitHub, GitLab, Gitea, Forgejo and Gerrit in **Settings → Integrations**: pull requests on the Issues and PRs board, branch badges, PR diffs and walkthroughs, review votes, threaded comments, merge, and worktrees started from a pull request.
 
-## Features (v0.2.5)
+## Features (v0.2.6)
 
 - **Pull requests** — list and filter (open / merged / closed / all, created by me, review requested, text search), preview with description, labels, reviewers, votes, commits and activity.
 - **Create, edit, retarget** — open a PR from the Git panel, change title/description, move the base branch, draft ↔ ready, abandon ↔ reactivate.
@@ -27,7 +27,7 @@ Not there yet: fork pull requests (only read in lists/previews), on-premises Azu
 2. Paste `https://github.com/JulienMaille/openchamber-azure-devops.git` (or a release ZIP, or the folder path of a clone) into **Folder, ZIP, or URL** and choose **Add**. On desktop, the badge above opens the app with that repository in the add dialog.
 3. Allow the permissions (**Acts as the Git host Azure DevOps**, **Run a local service** with `git`) and enable it.
 
-Git installs follow the `main` branch; append `#v0.2.5` to the URL to pin a tag. Updates are offered in Settings → Extensions when `version` in `package.json` rises. Release ZIPs are attached to the [Releases](https://github.com/JulienMaille/openchamber-azure-devops/releases) page.
+Git installs follow the `main` branch; append `#v0.2.6` to the URL to pin a tag. Updates are offered in Settings → Extensions when `version` in `package.json` rises. Release ZIPs are attached to the [Releases](https://github.com/JulienMaille/openchamber-azure-devops/releases) page.
 
 ## Connect your organization
 

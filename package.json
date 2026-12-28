@@ -1,6 +1,6 @@
 {
   "name": "openchamber-azure-devops",
-  "version": "0.2.5",
+  "version": "0.2.6",
   "description": "OpenChamber source-control provider extension for Azure DevOps Repos",
   "type": "module",
   "license": "MIT",
